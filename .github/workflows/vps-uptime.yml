@@ -1,0 +1,99 @@
+name: vps-uptime
+
+# Monitor eksternal: jalan dari runner GitHub (bukan dari VPS), jadi tetap
+# bisa kirim alert Telegram walaupun VPS mati total.
+# State "sebelumnya" diambil dari conclusion run terakhir workflow ini.
+
+on:
+  schedule:
+    - cron: "*/5 * * * *"
+  workflow_dispatch:
+    inputs:
+      force_alert:
+        description: "Kirim pesan Telegram tes (tanpa menilai status)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: vps-uptime
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      TG_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+      TG_CHAT: ${{ secrets.TELEGRAM_CHAT_ID }}
+    steps:
+      - name: Cek endpoint VPS
+        id: cek
+        run: |
+          set -u
+          fail=0
+          detail=""
+          for url in https://bpservice.web.id https://kas.bpservice.web.id https://hermes.bpservice.web.id; do
+            code=$(curl -sS -o /dev/null -m 25 -w '%{http_code}' "$url" 2>/dev/null || echo 000)
+            case "$code" in
+              2??|3??) ok="ok" ;;
+              *) ok="GAGAL"; fail=1 ;;
+            esac
+            detail="$detail ${url}=${code}(${ok})"
+          done
+          if timeout 10 bash -c 'exec 3<>/dev/tcp/149.41.199.51/22' 2>/dev/null; then
+            ssh="ok"
+          else
+            ssh="GAGAL"; fail=1
+          fi
+          detail="$detail ssh22=${ssh}"
+          echo "fail=$fail" >> "$GITHUB_OUTPUT"
+          echo "detail=$detail" >> "$GITHUB_OUTPUT"
+          echo "detail:${detail}"
+
+      - name: Lihat conclusion run sebelumnya
+        id: prev
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          prev=$(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/vps-uptime.yml/runs?per_page=1&status=completed" \
+            --jq '.workflow_runs[0].conclusion // "none"' 2>/dev/null || echo unknown)
+          echo "prev=$prev" >> "$GITHUB_OUTPUT"
+          echo "previous conclusion: $prev"
+
+      - name: Alert Telegram (hanya saat status berubah / tes)
+        env:
+          FAIL: ${{ steps.cek.outputs.fail }}
+          DETAIL: ${{ steps.cek.outputs.detail }}
+          PREV: ${{ steps.prev.outputs.prev }}
+          FORCE: ${{ inputs.force_alert }}
+        run: |
+          set -u
+          send() {
+            curl -sS -m 20 -X POST "https://api.telegram.org/bot${TG_TOKEN}/sendMessage" \
+              --data-urlencode "chat_id=${TG_CHAT}" \
+              --data-urlencode "text=$1" \
+              -o /tmp/tg.json -w 'telegram http=%{http_code}\n' || true
+            head -c 300 /tmp/tg.json 2>/dev/null; echo
+          }
+          now=$(date -u '+%Y-%m-%d %H:%M UTC')
+          if [ "${FORCE:-false}" = "true" ]; then
+            send "🔔 Tes alert uptime (GitHub Actions ${now}):${DETAIL}"
+            exit 0
+          fi
+          if [ "$FAIL" = "1" ] && [ "$PREV" != "failure" ]; then
+            send "🚨 VPS bpservice.web.id tidak merespons cek eksternal GitHub (${now}):${DETAIL}"
+          elif [ "$FAIL" = "0" ] && [ "$PREV" = "failure" ]; then
+            send "✅ VPS bpservice.web.id PULIH (${now}):${DETAIL}"
+          else
+            echo "tidak ada perubahan status (fail=$FAIL prev=$PREV) — tidak kirim pesan"
+          fi
+
+      - name: Tandai run gagal kalau VPS mati
+        if: steps.cek.outputs.fail == '1'
+        run: |
+          echo "VPS tidak merespons: ${{ steps.cek.outputs.detail }}"
+          exit 1
